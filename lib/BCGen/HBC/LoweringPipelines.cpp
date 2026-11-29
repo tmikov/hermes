@@ -66,7 +66,7 @@ void lowerModuleIR(Module *M, const BytecodeGenerationOptions &options) {
   // Lower AllocObjectLiteral into a mixture of LIRAllocObjectFromBufferInst,
   // AllocObjectInst, DefineOwnPropertyInst and StorePropertyInst.
   PM.addPass(new LowerAllocObjectLiteral());
-  PM.addPass(new LowerArgumentsArray());
+  PM.addPass(new LowerArgumentsArray(options.optimizationEnabled));
   PM.addPass(new LimitAllocArray(UINT16_MAX));
   PM.addPass(new DedupReifyArguments());
   PM.addPass(new LowerSwitchIntoJumpTables());

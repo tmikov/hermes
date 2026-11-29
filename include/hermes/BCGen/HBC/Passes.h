@@ -38,13 +38,23 @@ class LoadConstants : public FunctionPass {
   bool runOnFunction(Function *F) override;
 };
 
-// Lower uses of the JS `arguments` array into HBC*Arguments* instructions.
+/// Lower uses of the JS `arguments` array into HBC*Arguments* instructions.
+/// The arguments object is created lazily: a stack slot, the lazy register,
+/// holds undefined until an instruction needs the object. When optimizing, a
+/// call f.apply(x, arguments) gets a fast path that forwards the frame's
+/// arguments (HermesBuiltin.applyArguments), taken while the register is
+/// still undefined and f.apply is the builtin.
 class LowerArgumentsArray : public FunctionPass {
  private:
+  /// Whether to give f.apply(x, arguments) a fast path.
+  bool optimize_;
+
   CreateArgumentsInst *getCreateArgumentsInst(Function *F);
 
  public:
-  explicit LowerArgumentsArray() : FunctionPass("LowerArgumentsArray") {}
+  /// \param optimize whether to give f.apply(x, arguments) its fast path.
+  explicit LowerArgumentsArray(bool optimize)
+      : FunctionPass("LowerArgumentsArray"), optimize_(optimize) {}
   ~LowerArgumentsArray() override = default;
   bool runOnFunction(Function *F) override;
 };

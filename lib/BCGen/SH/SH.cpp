@@ -2761,7 +2761,7 @@ bool lowerModuleIR(Module *M, bool optimize) {
   PM.addPass(createLowerBuiltinCalls());
   PM.addPass(new LowerNumericProperties());
   PM.addPass(new LowerAllocObjectLiteral());
-  PM.addPass(new hbc::LowerArgumentsArray());
+  PM.addPass(new hbc::LowerArgumentsArray(optimize));
   PM.addPass(new LimitAllocArray(UINT16_MAX));
   PM.addPass(new hbc::DedupReifyArguments());
   // TODO Consider supporting LowerSwitchIntoJumpTables for optimization

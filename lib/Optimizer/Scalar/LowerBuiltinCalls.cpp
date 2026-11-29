@@ -57,8 +57,6 @@ class LowerBuiltinCallsContext {
   /// Identifier of "HermesInternal".
   const Identifier hermesInternalID;
 
-  /// Identifier of "apply".
-  const Identifier applyID;
   /// Identifier of "call".
   const Identifier callID;
 
@@ -76,7 +74,6 @@ class LowerBuiltinCallsContext {
 
 LowerBuiltinCallsContext::LowerBuiltinCallsContext(StringTable &strTab)
     : hermesInternalID(strTab.getIdentifier("HermesInternal")),
-      applyID(strTab.getIdentifier("apply")),
       callID(strTab.getIdentifier("call")) {
   // First insert all objects.
   int objIndex = 0;
@@ -94,7 +91,6 @@ LowerBuiltinCallsContext::LowerBuiltinCallsContext(StringTable &strTab)
       BuiltinMethod::object##_##name;
 #include "hermes/FrontEndDefs/Builtins.def"
 
-  calleeNamesToTryOptimize_.insert(applyID);
   calleeNamesToTryOptimize_.insert(callID);
 }
 
@@ -283,50 +279,6 @@ static bool tryOptimizeKnownCallable(
             ? callInst->getArgument(1)
             : builder.getLiteralUndefined(),
         args);
-    builder.createBranchInst(newBB);
-
-    builder.setInsertionBlock(slowBB);
-    auto *branchToNew = builder.createBranchInst(newBB);
-    callInst->moveBefore(branchToNew);
-
-    builder.setInsertionPoint(&*newBB->begin());
-    auto *phi = builder.createPhiInst();
-    callInst->replaceAllUsesWith(phi);
-    phi->addEntry(fastCall, fastBB);
-    phi->addEntry(callInst, slowBB);
-
-    return true;
-  }
-
-  if (propLit->getValue() == builtins.applyID &&
-      callInst->getNumArguments() == 3 &&
-      llvh::isa<CreateArgumentsInst>(callInst->getArgument(2)) &&
-      callInst->getArgument(2)->hasOneUser()) {
-    // We require that the CreateArgumentsInst has only one user: this call.
-    // LoadProperty may invoke a getter on Object.prototype and leak arguments.
-    // Other calls must be validated to be safe as well.
-    // TODO: Handle more complex cases.
-
-    // Add a fast path for "apply(thisVal, arguments)"
-    // by splitting the basic block and trying to do a "fast apply" by copying
-    // the arguments directly via HermesBuiltin_applyArguments.
-    BasicBlock *oldBB = callInst->getParent();
-    BasicBlock *newBB = splitBasicBlock(oldBB, callInst->getIterator());
-
-    BasicBlock *slowBB = builder.createBasicBlock(F);
-    BasicBlock *fastBB = builder.createBasicBlock(F);
-
-    builder.setInsertionBlock(oldBB);
-    builder.createBranchIfBuiltinInst(
-        BuiltinMethod::HermesBuiltin_functionPrototypeApply,
-        callInst->getCallee(),
-        fastBB,
-        slowBB);
-
-    builder.setInsertionBlock(fastBB);
-    auto *fastCall = builder.createCallBuiltinInst(
-        BuiltinMethod::HermesBuiltin_applyArguments,
-        {callInst->getThis(), callInst->getArgument(1)});
     builder.createBranchInst(newBB);
 
     builder.setInsertionBlock(slowBB);

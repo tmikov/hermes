@@ -86,3 +86,12 @@ JSFunction::_callImpl with its setjmp), which the JIT does not see, and
     01a20f11-e9f4-7198-9466-e24efcee8070 LowerBuiltinCalls: lower f.apply(x, arguments) when arguments has more than one user
     01a20f11-ea06-751d-ba9a-49c54b9d2697 JIT: run a forward's target on the wrapper's own incoming arguments
     01a20f11-ea1a-7749-a1a8-db15365e9477 JIT: reduce the cost of new on a plain function
+- 2026-11-29T02:15:54.129Z  Tzvetan Mikov <tmikov@gmail.com>  comment
+    The forward-twice item is done by this work. Box2D, x86-64 Release,
+    from bytecode, medians of 9, parent against new: JIT HV64 ratio 1.121,
+    JIT HV32 ratio 1.062, interpreter HV64 ratio 1.040, interpreter HV32
+    ratio 1.034. The other 21 benchmarks stayed within their spread in all
+    four tables. This closed 01a20f11-e9f4 (LowerBuiltinCalls: lower
+    f.apply(x, arguments) when arguments has more than one user). The
+    commit is the one titled "Compiler: forward arguments at every
+    f.apply(x, arguments)".

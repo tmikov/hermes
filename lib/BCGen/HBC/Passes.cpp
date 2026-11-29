@@ -15,8 +15,10 @@
 #include "hermes/BCGen/MovElimination.h"
 #include "hermes/BCGen/RegAlloc.h"
 #include "hermes/IR/IRUtils.h"
+#include "hermes/Optimizer/Scalar/Utils.h"
 #include "hermes/Support/Statistic.h"
 
+#include "llvh/ADT/DenseMap.h"
 #include "llvh/ADT/SetVector.h"
 
 #define DEBUG_TYPE "hbc-backend"
@@ -362,6 +364,201 @@ CreateArgumentsInst *LowerArgumentsArray::getCreateArgumentsInst(Function *F) {
   return nullptr;
 }
 
+/// \return true if \p user has the form f.apply(x, arguments): a call with no
+/// new.target and exactly `this` and two more arguments, the last being
+/// \p createArguments, which is no other operand of the call, and whose callee
+/// is a load of the property "apply".
+static bool isForwardCandidate(
+    Instruction *user,
+    CreateArgumentsInst *createArguments) {
+  if (!llvh::isa<CallInst>(user) && !llvh::isa<HBCCallNInst>(user))
+    return false;
+  auto *call = llvh::cast<BaseCallInst>(user);
+  if (!llvh::isa<LiteralUndefined>(call->getNewTarget()))
+    return false;
+  if (call->getNumArguments() != 3 || call->getArgument(2) != createArguments)
+    return false;
+  unsigned uses = 0;
+  for (unsigned i = 0, e = user->getNumOperands(); i < e; ++i)
+    uses += user->getOperand(i) == createArguments;
+  if (uses != 1)
+    return false;
+  auto *load = llvh::dyn_cast<BaseLoadPropertyInst>(call->getCallee());
+  if (!load)
+    return false;
+  auto *prop = llvh::dyn_cast<LiteralString>(load->getProperty());
+  return prop && prop->getValue().str() == "apply";
+}
+
+/// Find the users of \p createArguments that get the fast path. A call of
+/// the form f.apply(x, arguments) is one unless every path to it from the
+/// entry of \p F passes a user that creates the object unconditionally.
+/// Must run after the property loads from \p createArguments have been
+/// rewritten to use \p lazyReg, and before any block is split.
+/// \param[out] sites maps each such call to whether it has to test the lazy
+///   register: false when no instruction that may create the object can
+///   execute before the call.
+static void findForwardSites(
+    Function *F,
+    CreateArgumentsInst *createArguments,
+    AllocStackInst *lazyReg,
+    llvh::SmallDenseMap<Instruction *, bool, 4> &sites) {
+  // The calls of the form f.apply(x, arguments), and the other users, which
+  // get an unconditional reify in front.
+  llvh::SmallPtrSet<Instruction *, 8> candidates;
+  llvh::SmallPtrSet<Instruction *, 8> unconditional;
+  // Every instruction that may write the lazy register.
+  llvh::SmallPtrSet<Instruction *, 8> reifyPoints;
+  for (Instruction *user : createArguments->getUsers()) {
+    if (auto *phi = llvh::dyn_cast<PhiInst>(user)) {
+      // The reify goes on the edge from each predecessor that passes
+      // the arguments object.
+      for (unsigned i = 0, e = phi->getNumEntries(); i < e; ++i) {
+        auto entry = phi->getEntry(i);
+        if (entry.first == createArguments)
+          reifyPoints.insert(entry.second->getTerminator());
+      }
+      continue;
+    }
+    reifyPoints.insert(user);
+    if (isForwardCandidate(user, createArguments))
+      candidates.insert(user);
+    else
+      unconditional.insert(user);
+  }
+  if (candidates.empty())
+    return;
+  for (Instruction *user : lazyReg->getUsers()) {
+    if (llvh::isa<HBCGetArgumentsPropByValInst>(user))
+      reifyPoints.insert(user);
+  }
+
+  // A candidate is a site unless every path to it from the entry passes an
+  // unconditional reify. Walk from the entry, stopping at the first
+  // unconditional reify of each block.
+  llvh::SmallPtrSet<BasicBlock *, 16> visited;
+  llvh::SmallVector<BasicBlock *, 16> worklist;
+  visited.insert(&F->front());
+  worklist.push_back(&F->front());
+  while (!worklist.empty()) {
+    BasicBlock *BB = worklist.pop_back_val();
+    bool blocked = false;
+    for (Instruction &I : *BB) {
+      if (unconditional.count(&I)) {
+        blocked = true;
+        break;
+      }
+      if (candidates.count(&I))
+        sites.try_emplace(&I, true);
+    }
+    if (blocked)
+      continue;
+    for (BasicBlock *succ : successors(BB)) {
+      if (visited.insert(succ).second)
+        worklist.push_back(succ);
+    }
+  }
+  if (sites.empty())
+    return;
+
+  // The register test of a site can be dropped when no reify point can
+  // execute before the site. A call that throws inside a try reaches the
+  // handler by an edge the block graph does not have, so keep every test
+  // in a function that has a try.
+  for (BasicBlock &BB : *F) {
+    if (llvh::isa<TryStartInst>(BB.getTerminator()))
+      return;
+  }
+  // The blocks reachable, by one or more edges, from a block that has a
+  // reify point.
+  visited.clear();
+  for (Instruction *point : reifyPoints) {
+    for (BasicBlock *succ : successors(point->getParent())) {
+      if (visited.insert(succ).second)
+        worklist.push_back(succ);
+    }
+  }
+  while (!worklist.empty()) {
+    BasicBlock *BB = worklist.pop_back_val();
+    for (BasicBlock *succ : successors(BB)) {
+      if (visited.insert(succ).second)
+        worklist.push_back(succ);
+    }
+  }
+  for (auto &site : sites) {
+    BasicBlock *BB = site.first->getParent();
+    if (visited.count(BB))
+      continue;
+    // Is there a reify point before the site in its own block?
+    bool earlier = false;
+    for (Instruction &I : *BB) {
+      if (&I == site.first)
+        break;
+      if (reifyPoints.count(&I)) {
+        earlier = true;
+        break;
+      }
+    }
+    site.second = earlier;
+  }
+}
+
+/// Replace \p call, a call found by findForwardSites, with the fast path,
+/// the original call behind a reify of \p lazyReg, and a phi of the two
+/// results. \p needsTest adds the test of \p lazyReg in front.
+static void lowerForwardSite(
+    IRBuilder &builder,
+    BaseCallInst *call,
+    AllocStackInst *lazyReg,
+    bool isStrict,
+    bool needsTest) {
+  Function *F = call->getFunction();
+  builder.setLocation(call->getLocation());
+
+  BasicBlock *oldBB = call->getParent();
+  BasicBlock *newBB = splitBasicBlock(oldBB, call->getIterator());
+  BasicBlock *slowBB = builder.createBasicBlock(F);
+  BasicBlock *fastBB = builder.createBasicBlock(F);
+
+  builder.setInsertionBlock(oldBB);
+  if (needsTest) {
+    // The register holds undefined or the arguments object.
+    BasicBlock *checkBB = builder.createBasicBlock(F);
+    builder.createCondBranchInst(
+        builder.createLoadStackInst(lazyReg), slowBB, checkBB);
+    builder.setInsertionBlock(checkBB);
+  }
+  builder.createBranchIfBuiltinInst(
+      BuiltinMethod::HermesBuiltin_functionPrototypeApply,
+      call->getCallee(),
+      fastBB,
+      slowBB);
+
+  builder.setInsertionBlock(fastBB);
+  auto *fastCall = builder.createCallBuiltinInst(
+      BuiltinMethod::HermesBuiltin_applyArguments,
+      {call->getThis(), call->getArgument(1)});
+  builder.createBranchInst(newBB);
+
+  builder.setInsertionBlock(slowBB);
+  if (isStrict)
+    builder.createLIRReifyArgumentsStrictInst(lazyReg);
+  else
+    builder.createLIRReifyArgumentsLooseInst(lazyReg);
+  auto *array = builder.createUnionNarrowTrustedInst(
+      builder.createLoadStackInst(lazyReg), Type::createObject());
+  auto *branchToNew = builder.createBranchInst(newBB);
+  call->moveBefore(branchToNew);
+  call->setArgument(array, 2);
+
+  builder.setInsertionPoint(&*newBB->begin());
+  auto *phi = builder.createPhiInst();
+  phi->setType(call->getType());
+  call->replaceAllUsesWith(phi);
+  phi->addEntry(fastCall, fastBB);
+  phi->addEntry(call, slowBB);
+}
+
 bool LowerArgumentsArray::runOnFunction(Function *F) {
   IRBuilder builder(F);
   movePastFirstInBlock(builder, &*F->begin());
@@ -412,10 +609,26 @@ bool LowerArgumentsArray::runOnFunction(Function *F) {
     }
   }
 
+  // The f.apply(x, arguments) calls that get a fast path, and whether each
+  // needs to test the lazy register first. Found before any block is split.
+  llvh::SmallDenseMap<Instruction *, bool, 4> sites;
+  if (optimize_)
+    findForwardSites(F, createArguments, lazyReg, sites);
+
   uniqueUsers.clear();
   uniqueUsers.insert(
       createArguments->getUsers().begin(), createArguments->getUsers().end());
   for (Instruction *user : uniqueUsers) {
+    auto site = sites.find(user);
+    if (site != sites.end()) {
+      lowerForwardSite(
+          builder,
+          llvh::cast<BaseCallInst>(user),
+          lazyReg,
+          isStrict,
+          site->second);
+      continue;
+    }
     if (auto *phi = llvh::dyn_cast<PhiInst>(user)) {
       // We have to insert another branch where we can reify the value.
       for (int i = 0, n = phi->getNumEntries(); i < n; i++) {
@@ -465,6 +678,9 @@ bool LowerArgumentsArray::runOnFunction(Function *F) {
     }
   }
 
+  assert(
+      !createArguments->hasUsers() &&
+      "every user of the arguments object must have been rewritten");
   createArguments->eraseFromParent();
   return true;
 }
