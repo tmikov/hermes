@@ -42,6 +42,7 @@ set(RTSources
   IdentifierTableTest.cpp
   InstrumentationAPITest.cpp
   InternalPropertiesTest.cpp
+  IntrinsicGettersTest.cpp
   InterpreterTest.cpp
   JitChainWalkTest.cpp
   JitStringPrepTest.cpp

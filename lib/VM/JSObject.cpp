@@ -3661,6 +3661,13 @@ CallResult<bool> JSObject::updateOwnProperty(
   } else if (dpFlags.isAccessor()) {
     auto shv = SmallHermesValue::encodeHermesValue(*valueOrAccessor, runtime);
     setNamedSlotValueUnsafe(selfHandle.get(), runtime, desc, shv);
+    // Storing a new accessor does not change the class. With unchanged
+    // flags nothing has bumped the epoch; after a flags change,
+    // replaceClass above already has, and this second bump is harmless.
+    // Caches that depend on the accessors of an epoch-cached object
+    // (intrinsicGetterGroupValid) must see the change.
+    if (LLVM_UNLIKELY(selfHandle->isCachedUsingEpoch(runtime)))
+      runtime.incParentCacheEpoch();
   } else {
     // If checkPropertyUpdate() returned needSet, but there is no value or
     // accessor, clear the value.
