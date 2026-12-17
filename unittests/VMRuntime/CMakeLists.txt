@@ -45,6 +45,7 @@ set(RTSources
   IntrinsicGettersTest.cpp
   InterpreterTest.cpp
   JitChainWalkTest.cpp
+  JitIntrinsicPrepTest.cpp
   JitStringPrepTest.cpp
   JSLibTest.cpp
   JSONParseTest.cpp
