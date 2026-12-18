@@ -49,6 +49,7 @@ set(RTSources
   JitIntrinsicPrepTest.cpp
   JitStringPrepTest.cpp
   JSLibTest.cpp
+  JSONKeyPredictorTest.cpp
   JSONParseTest.cpp
   JSTypedArrayTest.cpp
   NativeFrameTest.cpp
